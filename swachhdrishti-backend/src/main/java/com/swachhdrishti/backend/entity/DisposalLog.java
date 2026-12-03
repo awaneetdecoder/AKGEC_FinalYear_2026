@@ -32,5 +32,16 @@ public class DisposalLog {
 
     private Boolean isAuthorised = false;
 
+    // ---- Evidence added in Phase 3 ----
+    private Double accuracyMeters;          // device-reported GPS accuracy (null = not reported)
+    private Double distanceMeters;          // Haversine distance to the nearest authorised zone
+    private String zoneName;                // that nearest zone
+
+    // True when the position failed a plausibility rule (mock flag, coarse fix, teleport jump).
+    private Boolean suspicious = false;
+
+    @jakarta.persistence.Column(length = 300)
+    private String rejectReason;
+
     private LocalDateTime disposedAt = LocalDateTime.now();
 }

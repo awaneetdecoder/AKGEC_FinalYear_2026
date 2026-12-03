@@ -17,6 +17,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.List;
 
@@ -34,6 +35,22 @@ public class WorkerService {
 
     @Value("${app.repeat-monitor.window-hours:72}")
     private long monitorWindowHours;
+
+    // --- GPS plausibility policy (Phase 3) ---
+    @Value("${app.geofence.require-telemetry:false}")
+    private boolean requireTelemetry;
+
+    @Value("${app.geofence.max-accuracy-meters:75}")
+    private double maxAccuracyMeters;
+
+    @Value("${app.geofence.max-speed-kmh:200}")
+    private double maxSpeedKmh;
+
+    @Value("${app.geofence.min-interval-seconds:10}")
+    private double minIntervalSeconds;
+
+    @Value("${app.geofence.jump-window-minutes:30}")
+    private long jumpWindowMinutes;
 
     public WorkerService(ComplaintRepository complaintRepository,
                          UserRepository userRepository,
@@ -117,7 +134,17 @@ public class WorkerService {
         }
 
         double distance = Math.round(nearestDistance * 10) / 10.0;
-        boolean isAuthorised = nearestDistance <= nearest.getRadiusMeters();
+        boolean withinZone = nearestDistance <= nearest.getRadiusMeters();
+
+        // Plausibility of the reported position itself (mock flag, coarse fix, teleport jump).
+        LocalDateTime now = LocalDateTime.now();
+        GpsPlausibility.Verdict plausibility = GpsPlausibility.check(
+                new GpsPlausibility.Policy(requireTelemetry, maxAccuracyMeters, maxSpeedKmh, minIntervalSeconds),
+                request.getAccuracyMeters(), request.getMocked(),
+                previousTrustedFix(workerId, now),
+                request.getWorkerLatitude(), request.getWorkerLongitude());
+
+        boolean isAuthorised = withinZone && plausibility.ok();
 
         DisposalLog log = new DisposalLog();
         log.setComplaint(complaint);
@@ -125,9 +152,20 @@ public class WorkerService {
         log.setWorkerLatitude(request.getWorkerLatitude());
         log.setWorkerLongitude(request.getWorkerLongitude());
         log.setIsAuthorised(isAuthorised);
+        log.setAccuracyMeters(request.getAccuracyMeters());
+        log.setDistanceMeters(distance);
+        log.setZoneName(nearest.getZoneName());
+        log.setSuspicious(!plausibility.ok());
+        log.setRejectReason(!plausibility.ok() ? truncate(plausibility.reason(), 300)
+                : (withinZone ? null : "outside the " + nearest.getRadiusMeters() + " m zone radius"));
         disposalLogRepository.save(log);
 
-        if (!isAuthorised) {
+        if (!plausibility.ok()) {
+            return new WorkerVerifyResponse(false, distance, nearest.getZoneName(),
+                    "Location rejected: " + plausibility.reason()
+                            + ". The attempt was recorded and flagged for officer review.");
+        }
+        if (!withinZone) {
             return new WorkerVerifyResponse(false, distance, nearest.getZoneName(),
                     "Too far from " + nearest.getZoneName() + " (" + distance + " m). You must be within "
                             + nearest.getRadiusMeters() + " m to confirm this cleanup.");
@@ -135,7 +173,6 @@ public class WorkerService {
 
         // GPS check passed: mark cleaned, record the worker, reward the citizen,
         // and start the 72-hour fraud watch (Layer 2).
-        LocalDateTime now = LocalDateTime.now();
         complaint.setStatus(Complaint.Status.CLEANED);
         complaint.setAssignedWorker(worker);
         complaint.setCleanedAt(now);
@@ -153,5 +190,19 @@ public class WorkerService {
 
         return new WorkerVerifyResponse(true, distance, nearest.getZoneName(),
                 "Cleanup verified at " + nearest.getZoneName() + ". Complaint marked as cleaned.");
+    }
+
+    /** The worker's latest trustworthy fix within the jump window, or null if there is none. */
+    private GpsPlausibility.Previous previousTrustedFix(Long workerId, LocalDateTime now) {
+        List<DisposalLog> recent = disposalLogRepository.findTrustedRecent(
+                workerId, maxAccuracyMeters, now.minusMinutes(jumpWindowMinutes));
+        if (recent.isEmpty()) return null;
+        DisposalLog last = recent.get(0);
+        long seconds = Math.max(0, Duration.between(last.getDisposedAt(), now).getSeconds());
+        return new GpsPlausibility.Previous(last.getWorkerLatitude(), last.getWorkerLongitude(), seconds);
+    }
+
+    private static String truncate(String s, int max) {
+        return s == null || s.length() <= max ? s : s.substring(0, max);
     }
 }

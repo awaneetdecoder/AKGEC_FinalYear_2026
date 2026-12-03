@@ -19,6 +19,7 @@ import java.io.IOException;
  *  - anything outside /api/** (the Staff Portal's static files, /actuator/health)
  *  - CORS preflight (OPTIONS) requests, which browsers send WITHOUT a token
  *  - the sign-in and sign-up endpoints
+ *  - /api/public/** (non-sensitive runtime config for the portal)
  */
 @Component
 public class JwtAuthFilter extends OncePerRequestFilter {
@@ -34,7 +35,8 @@ public class JwtAuthFilter extends OncePerRequestFilter {
         String path = request.getRequestURI();
         if ("OPTIONS".equalsIgnoreCase(request.getMethod())) return true;
         if (!path.startsWith("/api/")) return true;
-        return path.equals("/api/auth/login") || path.equals("/api/auth/register");
+        return path.equals("/api/auth/login") || path.equals("/api/auth/register")
+                || path.startsWith("/api/public/");
     }
 
     @Override

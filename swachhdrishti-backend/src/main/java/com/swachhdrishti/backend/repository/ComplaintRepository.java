@@ -12,6 +12,13 @@ public interface ComplaintRepository extends JpaRepository<Complaint, Long> {
 
     long countByStatus(Complaint.Status status);
 
+    // Officer review (Phase 2)
+    List<Complaint> findBySeverityReviewedAtIsNotNull();
+
+    long countByNeedsReviewTrue();
+
+    long countByAssignedWorker_UserIdAndStatus(Long workerId, Complaint.Status status);
+
     List<Complaint> findByCitizen_UserIdOrderByCreatedAtDesc(Long citizenId);
 
     // Rough pre-filter using a lat/lng bounding box (fast, uses no trig).

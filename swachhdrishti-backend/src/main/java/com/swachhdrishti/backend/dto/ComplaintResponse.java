@@ -1,9 +1,12 @@
 package com.swachhdrishti.backend.dto;
 
 import com.swachhdrishti.backend.entity.Complaint;
+import com.swachhdrishti.backend.service.DetectionJson;
+import com.swachhdrishti.backend.service.RoboflowService;
 import com.swachhdrishti.backend.service.SeverityService;
 
 import java.time.LocalDateTime;
+import java.util.List;
 
 /** What we send back after a complaint is created or looked up. */
 public record ComplaintResponse(
@@ -23,7 +26,15 @@ public record ComplaintResponse(
         Long assignedWorkerId,
         String assignedWorkerName,
         LocalDateTime createdAt,
-        LocalDateTime cleanedAt) {
+        LocalDateTime cleanedAt,
+        List<RoboflowService.Detection> detections,
+        Integer imageWidth,
+        Integer imageHeight,
+        Integer aiSeverity,
+        boolean reviewed,
+        String reviewedByName,
+        LocalDateTime reviewedAt,
+        String reviewNote) {
 
     public static ComplaintResponse from(Complaint c) {
         LocalDateTime due = null;
@@ -52,6 +63,14 @@ public record ComplaintResponse(
                 c.getAssignedWorker() == null ? null : c.getAssignedWorker().getUserId(),
                 c.getAssignedWorker() == null ? null : c.getAssignedWorker().getName(),
                 c.getCreatedAt(),
-                c.getCleanedAt());
+                c.getCleanedAt(),
+                DetectionJson.fromJson(c.getDetectionsJson()),
+                c.getImageWidth(),
+                c.getImageHeight(),
+                c.getAiSeverity(),
+                c.getSeverityReviewedAt() != null,
+                c.getSeverityReviewedBy() == null ? null : c.getSeverityReviewedBy().getName(),
+                c.getSeverityReviewedAt(),
+                c.getReviewNote());
     }
 }

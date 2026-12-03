@@ -61,8 +61,13 @@ public class ComplaintService {
         complaint.setGarbageType(detection.garbageType());
         complaint.setBoundingBoxAreaPct(detection.boundingBoxAreaPct());
         complaint.setSeverity(severity);
+        complaint.setAiSeverity(severity);
         complaint.setSlaDeadlineHours(severityService.calculateSlaHours(severity));
         complaint.setNeedsReview(!detection.confident());
+        complaint.setAiFallback(!detection.confident());
+        complaint.setDetectionsJson(DetectionJson.toJson(detection.detections()));
+        complaint.setImageWidth(detection.imageWidth() > 0 ? detection.imageWidth() : null);
+        complaint.setImageHeight(detection.imageHeight() > 0 ? detection.imageHeight() : null);
         complaint.setStatus(Complaint.Status.PENDING);
 
         Complaint saved = complaintRepository.save(complaint);

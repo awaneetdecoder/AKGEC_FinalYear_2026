@@ -290,6 +290,16 @@ const state = {
   complaints: [], zones: [], verifyingId: null,
 };
 
+/* Extension points: later phases register modules here (see /js/*.js).
+   Keeps this file stable while features are added as separate, testable scripts. */
+const ext = {
+  officerTabs: [],   // { id, label, render(bodyEl) }  -> extra tabs in the officer view
+  verifyTools: [],   // fn(complaint, panelEl)          -> extra widgets in the "Mark cleaned" panel
+  onReported: [],    // fn(complaint)                   -> after a citizen submits a report
+  onConfig: [],      // fn(config)                      -> after /api/public/config is loaded
+  openDetail: null,  // fn(complaintId)                 -> complaint detail modal
+};
+
 /* ---------- helpers ---------- */
 const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const fmtTime = (s) => { if (!s) return '—'; const d = new Date(String(s).replace(/(\.\d{3})\d+/, '$1')); return isNaN(d) ? esc(s) : d.toLocaleString([], { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' }); };
@@ -419,8 +429,9 @@ async function doRegister() {
 async function loadCitizen() {
   const [me, mine] = await Promise.all([api('/api/auth/me'), api('/api/complaints/mine')]);
   $('cCoins').textContent = me.cleanCoins; $('cReports').textContent = me.totalReports;
-  $('myReports').innerHTML = table(['#', 'Type', 'Sev', 'Status', 'Filed'],
-    mine.map((c) => `<tr><td>${esc(c.complaintId)}</td><td>${esc(c.garbageType)}</td><td>${sev(c.severity)}</td><td>${badge(c.status)}</td><td>${fmtTime(c.createdAt)}</td></tr>`),
+  $('myReports').innerHTML = table(['#', 'Type', 'Sev', 'Status', 'Filed', ''],
+    mine.map((c) => `<tr><td>${esc(c.complaintId)}</td><td>${esc(c.garbageType)}</td><td>${sev(c.severity)}</td><td>${badge(c.status)}</td><td>${fmtTime(c.createdAt)}</td>
+      <td><button class="sm ghost" data-action="detail" data-id="${esc(c.complaintId)}">Details</button></td></tr>`),
     'No reports yet — file your first one!');
 }
 async function uploadPhoto(file) {
@@ -452,6 +463,7 @@ async function submitReport() {
     const c = await post('/api/complaints', { photoUrl, latitude, longitude });
     $('reportResult').innerHTML = `<div class="result ok">Report #${esc(c.complaintId)} received · ${esc(c.garbageType)} · coverage ${esc(Math.round(c.boundingBoxAreaPct))}% · severity ${sev(c.severity)} · SLA ${sla(c)}${c.needsReview ? ' ' + badge('needs review', 'review') : ''}</div>`;
     $('photoUrl').value = ''; $('photoFile').value = ''; previewPhoto();
+    ext.onReported.forEach((f) => f(c));
     await loadCitizen();
   } catch (e) { toast(e.message, true); }
   finally { $('submitBtn').disabled = false; $('submitBtn').textContent = 'Submit report'; }
@@ -487,10 +499,10 @@ function renderWorkerQueue() {
       const mineJob = c.assignedWorkerId === state.user.userId;
       const open = c.status === 'PENDING' || c.status === 'REOPENED';
       const takenByOther = c.status === 'ASSIGNED' && !mineJob;
-      let actions = '';
+      let actions = `<button class="sm ghost" data-action="detail" data-id="${esc(c.complaintId)}">Details</button> `;
       if (open) actions += `<button class="sm ghost" data-action="assign" data-id="${esc(c.complaintId)}">Claim</button> `;
       if ((open || (c.status === 'ASSIGNED' && mineJob))) actions += `<button class="sm" data-action="openVerify" data-id="${esc(c.complaintId)}">Mark cleaned</button>`;
-      if (takenByOther) actions = `<span class="muted small">with ${esc(c.assignedWorkerName)}</span>`;
+      if (takenByOther) actions += `<span class="muted small">with ${esc(c.assignedWorkerName)}</span>`;
       return `<tr class="${c.status === 'REOPENED' ? 'reopened' : ''}">
         <td>${esc(c.complaintId)}</td><td>${esc(c.garbageType)} ${c.needsReview ? badge('review', 'review') : ''}</td><td>${sev(c.severity)}</td>
         <td>${esc(Math.round(c.boundingBoxAreaPct))}%</td><td>${sla(c)}</td><td>${badge(c.status)}</td>
@@ -516,17 +528,18 @@ function renderVerifyPanel() {
     <b class="small">Authorised zones</b><ul class="small" style="margin:4px 0 12px 18px;padding:0">${zoneList}</ul>
     <div class="row"><button id="gpsVerifyBtn" data-action="gpsVerify">📡 Use my GPS & confirm</button><button class="ghost" data-action="closeVerify">Cancel</button></div>
     <div id="verifyResult"></div>`;
+  ext.verifyTools.forEach((f) => f(c, p));
 }
-async function sendVerify(lat, lng) {
+async function sendVerify(lat, lng, extra = {}) {
   const box = $('verifyResult'); box.innerHTML = '<div class="result">Checking position…</div>';
   try {
-    const r = await post('/api/worker/verify', { complaintId: state.verifyingId, workerLatitude: lat, workerLongitude: lng });
+    const r = await post('/api/worker/verify', { complaintId: state.verifyingId, workerLatitude: lat, workerLongitude: lng, ...extra });
     box.innerHTML = `<div class="result ${r.verified ? 'ok' : 'bad'}">${r.verified ? '✅' : '⛔'} ${esc(r.message)} <span class="small">(${esc(r.distanceMeters)} m from ${esc(r.zoneName)})</span></div>`;
     if (r.verified) { toast('Cleanup verified.'); state.verifyingId = null; setTimeout(() => { $('verifyPanel').classList.add('hidden'); }, 2500); await loadWorker(); }
   } catch (e) { box.innerHTML = `<div class="result bad">${esc(e.message)}</div>`; }
 }
 async function gpsVerify() {
-  try { const g = await getGps(); await sendVerify(g.lat, g.lng); } catch (e) { $('verifyResult').innerHTML = `<div class="result bad">${esc(e.message)}</div>`; }
+  try { const g = await getGps(); await sendVerify(g.lat, g.lng, { accuracyMeters: g.accuracy }); } catch (e) { $('verifyResult').innerHTML = `<div class="result bad">${esc(e.message)}</div>`; }
 }
 /* ---------- officer ---------- */
 async function loadOfficer() {
@@ -536,7 +549,16 @@ async function loadOfficer() {
     ['chronicZones', 'Chronic zones'], ['rejectedCleanupAttempts', 'Rejected cleanups'], ['total', 'Total complaints']];
   $('officerStats').innerHTML = cards.map(([k, label]) =>
     `<div class="stat ${(k === 'reopened' || k === 'rejectedCleanupAttempts') && stats[k] ? 'alert' : ''}"><b>${esc(stats[k] ?? 0)}</b><span>${label}</span></div>`).join('');
+  renderExtraTabs();
   await renderOfficerTab();
+}
+function renderExtraTabs() {
+  const bar = $('officerTabs');
+  ext.officerTabs.forEach((t) => {
+    if (bar.querySelector(`[data-t="${t.id}"]`)) return;
+    const b = document.createElement('button');
+    b.dataset.action = 'oTab'; b.dataset.t = t.id; b.textContent = t.label; bar.appendChild(b);
+  });
 }
 async function renderOfficerTab() {
   const t = state.officerTab, body = $('officerBody');
@@ -545,10 +567,11 @@ async function renderOfficerTab() {
   try {
     if (t === 'queue') {
       const list = await api('/api/complaints');
-      body.innerHTML = table(['#', 'Type', 'Sev', 'Coverage', 'SLA', 'Status', 'Worker', 'Location', 'Filed'],
+      body.innerHTML = table(['#', 'Type', 'Sev', 'Coverage', 'SLA', 'Status', 'Worker', 'Location', 'Filed', ''],
         list.map((c) => `<tr class="${c.status === 'REOPENED' ? 'reopened' : ''}"><td>${esc(c.complaintId)}</td><td>${esc(c.garbageType)} ${c.needsReview ? badge('review', 'review') : ''}</td><td>${sev(c.severity)}</td>
           <td>${esc(Math.round(c.boundingBoxAreaPct))}%</td><td>${sla(c)}</td><td>${badge(c.status)}</td><td>${esc(c.assignedWorkerName || '—')}</td>
-          <td>${coords(c.latitude, c.longitude)}</td><td>${fmtTime(c.createdAt)}</td></tr>`), 'No complaints yet.');
+          <td>${coords(c.latitude, c.longitude)}</td><td>${fmtTime(c.createdAt)}</td>
+          <td><button class="sm ghost" data-action="detail" data-id="${esc(c.complaintId)}">Review</button></td></tr>`), 'No complaints yet.');
     } else if (t === 'hotspots') {
       const list = (await api('/api/officer/hotspots')).sort((a, b) => b.complaintCount - a.complaintCount);
       body.innerHTML = table(['Risk', 'Cluster centre', 'Complaints', 'Generated'],
@@ -559,11 +582,14 @@ async function renderOfficerTab() {
       body.innerHTML = table(['Location', 'Repeat count', 'Last flagged'],
         list.map((z) => `<tr><td>${coords(z.latitude, z.longitude)}</td><td><b>${esc(z.repeatCount)}</b></td><td>${fmtTime(z.flaggedAt)}</td></tr>`),
         'No chronic zones. These appear when the same spot re-triggers the 72-hour trap.');
-    } else {
+    } else if (t === 'logs') {
       const list = await api('/api/officer/disposal-logs');
       body.innerHTML = table(['When', 'Complaint', 'Worker', 'Worker position', 'Result'],
         list.map((l) => `<tr><td>${fmtTime(l.disposedAt)}</td><td>#${esc(l.complaintId)}</td><td>${esc(l.workerName)}</td><td>${coords(l.workerLatitude, l.workerLongitude)}</td>
           <td>${l.authorised ? badge('authorised', 'ok') : badge('rejected', 'bad')}</td></tr>`), 'No cleanup attempts yet.');
+    } else {
+      const x = ext.officerTabs.find((o) => o.id === t);
+      if (x) await x.render(body); else body.innerHTML = '<div class="empty">Unknown tab.</div>';
     }
   } catch (e) { body.innerHTML = `<div class="empty">${esc(e.message)}</div>`; }
 }
@@ -597,6 +623,7 @@ document.addEventListener('click', (ev) => {
     case 'oTab': state.officerTab = d.t; renderOfficerTab(); break;
     case 'runTrap': runTrap(); break;
     case 'runHotspots': runHotspots(); break;
+    case 'detail': if (ext.openDetail) ext.openDetail(Number(d.id)); break;
   }
 });
 document.addEventListener('change', (ev) => { if (ev.target && ev.target.id === 'photoFile') previewPhoto(); });
@@ -607,10 +634,17 @@ document.addEventListener('keydown', (ev) => {
 
 /* ---------- boot ---------- */
 (async function init() {
+  // Plug-in scripts (/js/*.js) are loaded after this one; wait until they have registered themselves.
+  if (document.readyState !== 'complete') await new Promise((r) => window.addEventListener('load', r, { once: true }));
   try { state.config = await api('/api/public/config'); } catch (_) { /* server may be down; login will say so */ }
+  ext.onConfig.forEach((f) => f(state.config || {}));
   loadSession();
   show();
 })();
 </script>
+<script src="/js/p1-detections.js"></script>
+<script src="/js/p2-review.js"></script>
+<script src="/js/p3-geofence.js"></script>
+<script src="/js/p4-map.js"></script>
 </body>
 </html>

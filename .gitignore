@@ -15,12 +15,11 @@ build/
 .env
 .env.*
 !.env.example
-application.properties
 application-local.properties
-application-h2.properties
 *.pem
 *.key
 firebase-service-account*.json
 
 # Uploaded photos
 uploads/
+data/

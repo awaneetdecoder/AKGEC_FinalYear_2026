@@ -24,6 +24,10 @@ public class HotspotCluster {
 
     private Integer complaintCount;
 
+    // Added in Phase 4
+    private Double radiusMeters;   // 90 % of the cluster's complaints lie within this distance of the centre
+    private Double avgSeverity;    // mean severity of the member complaints
+
     @Enumerated(EnumType.STRING)
     private RiskLevel riskLevel;
 

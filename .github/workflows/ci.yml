@@ -16,3 +16,14 @@ jobs:
       - name: Build & test
         working-directory: swachhdrishti-backend
         run: mvn -B verify
+
+  portal-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Staff Portal UI test (jsdom, mocked API)
+        working-directory: scripts/portal_smoke
+        run: npm install --no-audit --no-fund && npm test
