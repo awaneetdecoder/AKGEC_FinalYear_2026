@@ -23,8 +23,12 @@ public class HotspotSchedulerService {
     private static final Logger log = LoggerFactory.getLogger(HotspotSchedulerService.class);
     private static final int MAX_ITERATIONS = 100;
 
-    @Value("${app.hotspot.k:5}")
+    /** 0 = choose k automatically (silhouette score); > 0 = fixed k. */
+    @Value("${app.hotspot.k:0}")
     private int k;
+
+    @Value("${app.hotspot.k-max:8}")
+    private int kMax;
 
     @Value("${app.hotspot.min-complaints:5}")
     private int minComplaints;
@@ -53,7 +57,9 @@ public class HotspotSchedulerService {
     public int generateHotspots() {
         List<KMeansService.Point> points = complaintRepository.findAll().stream()
                 .filter(c -> c.getLatitude() != null && c.getLongitude() != null)
-                .map(c -> new KMeansService.Point(c.getLatitude(), c.getLongitude()))
+                // weight = severity, so a cluster of severe dumps ranks above the same number of small ones
+                .map(c -> new KMeansService.Point(c.getLatitude(), c.getLongitude(),
+                        c.getSeverity() == null ? SeverityService.FALLBACK_SEVERITY : c.getSeverity()))
                 .toList();
 
         if (points.size() < minComplaints) {
@@ -62,7 +68,9 @@ public class HotspotSchedulerService {
             return 0;
         }
 
-        List<KMeansService.ClusterResult> clusters = kMeansService.cluster(points, k, MAX_ITERATIONS);
+        int useK = k > 0 ? k : kMeansService.chooseK(points, 2, kMax);
+        log.info("Hotspot job: clustering {} complaint(s) with k={} ({}).", points.size(), useK, k > 0 ? "fixed" : "auto");
+        List<KMeansService.ClusterResult> clusters = kMeansService.cluster(points, useK, MAX_ITERATIONS);
 
         // Replace the old predictions with this fresh batch.
         hotspotClusterRepository.deleteAllInBatch();
@@ -75,7 +83,9 @@ public class HotspotSchedulerService {
             entity.setCenterLatitude(cluster.centerLat());
             entity.setCenterLongitude(cluster.centerLng());
             entity.setComplaintCount(cluster.count());
-            entity.setRiskLevel(riskLevelFor(cluster.count()));
+            entity.setRadiusMeters(Math.round(cluster.radiusMeters() * 10) / 10.0);
+            entity.setAvgSeverity(Math.round(cluster.meanWeight() * 100) / 100.0);
+            entity.setRiskLevel(riskLevelFor(cluster.count(), cluster.meanWeight()));
             hotspotClusterRepository.save(entity);
             written++;
         }
@@ -83,7 +93,15 @@ public class HotspotSchedulerService {
         return written;
     }
 
-    // Simple, explainable thresholds on cluster size.
+    /**
+     * Severity-weighted risk: a cluster of average severity 3 is judged on its raw size; a cluster of
+     * severity-5 dumps counts as if it were 5/3 as large, and a cluster of trivial reports as less.
+     */
+    static HotspotCluster.RiskLevel riskLevelFor(int complaintCount, double avgSeverity) {
+        return riskLevelFor((int) Math.round(complaintCount * avgSeverity / SeverityService.FALLBACK_SEVERITY));
+    }
+
+    // Simple, explainable thresholds on (effective) cluster size.
     static HotspotCluster.RiskLevel riskLevelFor(int complaintCount) {
         if (complaintCount >= 20) return HotspotCluster.RiskLevel.CRITICAL;
         if (complaintCount >= 10) return HotspotCluster.RiskLevel.HIGH;

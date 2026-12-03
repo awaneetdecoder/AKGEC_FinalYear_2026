@@ -3,105 +3,256 @@ package com.swachhdrishti.backend.service;
 import org.springframework.stereotype.Service;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Random;
 
-// A from-scratch K-Means clustering implementation — no external ML
-// library, exactly as your architecture describes. It groups a list of
-// GPS points into K clusters and returns each cluster's center and how
-// many points belong to it.
-//
-// This is genuinely simple math, not a black box — here's the idea in
-// plain words: start with K random guesses for cluster centers, assign
-// every point to whichever center is nearest, then move each center to
-// the middle of the points assigned to it, and repeat until the centers
-// stop moving much.
+/**
+ * From-scratch K-Means for complaint hotspots (no ML library - paper section 4.4).
+ *
+ * Compared with the first version this adds, without changing the public API used by the tests:
+ *  - K-Means++ seeding (spreads the initial centres, far more stable than random picks),
+ *  - clustering in METRES (local equirectangular projection) instead of raw degrees, so a
+ *    cluster is round on the ground rather than stretched east-west,
+ *  - a per-cluster radius (90th percentile member distance) and mean weight (e.g. severity),
+ *  - {@link #chooseK} - picks k by the silhouette score, so k need not be guessed.
+ *
+ * Fixed random seed => identical input gives identical output (reproducible for the viva).
+ */
 @Service
 public class KMeansService {
 
-    public record Point(double lat, double lng) {}
-    public record ClusterResult(double centerLat, double centerLng, int count) {}
+    /** A complaint location; {@code weight} is typically its severity (default 1). */
+    public record Point(double lat, double lng, double weight) {
+        public Point(double lat, double lng) {
+            this(lat, lng, 1.0);
+        }
+    }
+
+    /** One cluster: centre, member count, radius containing 90 % of members (m), mean member weight. */
+    public record ClusterResult(double centerLat, double centerLng, int count, double radiusMeters, double meanWeight) {
+        public ClusterResult(double centerLat, double centerLng, int count) {
+            this(centerLat, centerLng, count, 0.0, 1.0);
+        }
+    }
+
+    private static final double METERS_PER_DEGREE = 111_320.0;
+    private static final long SEED = 42L;
+    private static final int SILHOUETTE_SAMPLE = 400;
+
+    // ------------------------------------------------------------------ public API
 
     public List<ClusterResult> cluster(List<Point> points, int k, int maxIterations) {
-        if (points.size() < k) {
-            // Not enough data yet to form k meaningful clusters — this is
-            // the exact "K-Means needs 30 days of data" risk your project
-            // plan already identified. Callers should treat an empty or
-            // short result list as "not enough data yet", not an error.
-            k = Math.max(1, points.size());
-        }
+        if (points.isEmpty()) return List.of();
+        // Fewer points than k: the paper's "needs enough history" caveat - cluster what exists.
+        int kk = Math.max(1, Math.min(k, points.size()));
+        Projected proj = project(points);
+        Fit fit = fit(proj, kk, maxIterations);
+        return results(points, proj, fit);
+    }
 
-        List<Point> centers = initializeCenters(points, k);
+    /**
+     * Picks the number of clusters in [kMin, kMax] with the best mean silhouette score
+     * (1 = tight and well separated, 0 = overlapping, negative = wrongly clustered).
+     * Ties go to the smaller k. Returns the point count itself when there are fewer than 3 points.
+     */
+    public int chooseK(List<Point> points, int kMin, int kMax) {
+        int n = points.size();
+        if (n < 3) return Math.max(1, n);
+        int lo = Math.max(2, kMin);
+        int hi = Math.min(Math.max(lo, kMax), n - 1);
+        if (lo > hi) return Math.min(lo, n);
 
-        for (int iteration = 0; iteration < maxIterations; iteration++) {
-            List<List<Point>> assignments = new ArrayList<>();
-            for (int i = 0; i < k; i++) assignments.add(new ArrayList<>());
-
-            // Step 1: assign every point to its nearest current center.
-            for (Point p : points) {
-                int nearestIndex = nearestCenterIndex(p, centers);
-                assignments.get(nearestIndex).add(p);
+        Projected proj = project(points);
+        int bestK = lo;
+        double bestScore = -2;
+        for (int k = lo; k <= hi; k++) {
+            double s = silhouette(proj, fit(proj, k, 100), k);
+            if (s > bestScore + 1e-9) {
+                bestScore = s;
+                bestK = k;
             }
-
-            // Step 2: move each center to the average position of its points.
-            List<Point> newCenters = new ArrayList<>();
-            boolean moved = false;
-            for (int i = 0; i < k; i++) {
-                List<Point> group = assignments.get(i);
-                if (group.isEmpty()) {
-                    newCenters.add(centers.get(i)); // keep empty clusters where they were
-                    continue;
-                }
-                double avgLat = group.stream().mapToDouble(Point::lat).average().orElse(centers.get(i).lat());
-                double avgLng = group.stream().mapToDouble(Point::lng).average().orElse(centers.get(i).lng());
-                Point newCenter = new Point(avgLat, avgLng);
-                if (distanceSquared(newCenter, centers.get(i)) > 1e-10) moved = true;
-                newCenters.add(newCenter);
-            }
-
-            centers = newCenters;
-            if (!moved) break; // converged early, no need to keep iterating
         }
+        return bestK;
+    }
 
-        // Build final result with point counts per cluster.
-        List<List<Point>> finalAssignments = new ArrayList<>();
-        for (int i = 0; i < k; i++) finalAssignments.add(new ArrayList<>());
+    // ------------------------------------------------------------------ internals
+
+    private record Projected(double[] x, double[] y, double[] w, double lat0, double lng0, double cosLat0) {}
+
+    private record Fit(double[] cx, double[] cy, int[] assign) {}
+
+    private static Projected project(List<Point> points) {
+        int n = points.size();
+        double lat0 = 0, lng0 = 0;
         for (Point p : points) {
-            finalAssignments.get(nearestCenterIndex(p, centers)).add(p);
+            lat0 += p.lat();
+            lng0 += p.lng();
         }
-
-        List<ClusterResult> results = new ArrayList<>();
-        for (int i = 0; i < k; i++) {
-            results.add(new ClusterResult(centers.get(i).lat(), centers.get(i).lng(), finalAssignments.get(i).size()));
+        lat0 /= n;
+        lng0 /= n;
+        double cos = Math.cos(Math.toRadians(lat0));
+        double[] x = new double[n], y = new double[n], w = new double[n];
+        for (int i = 0; i < n; i++) {
+            Point p = points.get(i);
+            x[i] = (p.lng() - lng0) * METERS_PER_DEGREE * cos;
+            y[i] = (p.lat() - lat0) * METERS_PER_DEGREE;
+            w[i] = p.weight();
         }
-        return results;
+        return new Projected(x, y, w, lat0, lng0, cos);
     }
 
-    private List<Point> initializeCenters(List<Point> points, int k) {
-        // Simple random-pick initialization. Good enough for a small data set
-        // dataset; if you need more stable results later, look into
-        // "K-Means++" initialization as an upgrade.
-        List<Point> shuffled = new ArrayList<>(points);
-        java.util.Collections.shuffle(shuffled, new Random(42)); // fixed seed = reproducible results
-        return new ArrayList<>(shuffled.subList(0, k));
-    }
+    private static Fit fit(Projected p, int k, int maxIterations) {
+        int n = p.x().length;
+        Random rnd = new Random(SEED);
+        double[] cx = new double[k], cy = new double[k];
 
-    private int nearestCenterIndex(Point p, List<Point> centers) {
-        int bestIndex = 0;
-        double bestDist = Double.MAX_VALUE;
-        for (int i = 0; i < centers.size(); i++) {
-            double d = distanceSquared(p, centers.get(i));
-            if (d < bestDist) {
-                bestDist = d;
-                bestIndex = i;
+        // --- K-Means++ seeding: next centre is picked with probability proportional to D^2 ---
+        int first = rnd.nextInt(n);
+        cx[0] = p.x()[first];
+        cy[0] = p.y()[first];
+        double[] d2 = new double[n];
+        for (int i = 0; i < n; i++) d2[i] = sq(p.x()[i] - cx[0]) + sq(p.y()[i] - cy[0]);
+        for (int c = 1; c < k; c++) {
+            double total = 0;
+            for (double v : d2) total += v;
+            int pick;
+            if (total <= 0) {
+                pick = rnd.nextInt(n);                      // all points coincide
+            } else {
+                double r = rnd.nextDouble() * total, acc = 0;
+                pick = n - 1;
+                for (int i = 0; i < n; i++) {
+                    acc += d2[i];
+                    if (acc >= r) {
+                        pick = i;
+                        break;
+                    }
+                }
+            }
+            cx[c] = p.x()[pick];
+            cy[c] = p.y()[pick];
+            for (int i = 0; i < n; i++) {
+                d2[i] = Math.min(d2[i], sq(p.x()[i] - cx[c]) + sq(p.y()[i] - cy[c]));
             }
         }
-        return bestIndex;
+
+        // --- Lloyd iterations ---
+        int[] assign = new int[n];
+        Arrays.fill(assign, -1);
+        for (int iter = 0; iter < maxIterations; iter++) {
+            boolean changed = false;
+            for (int i = 0; i < n; i++) {
+                int nearest = nearest(p.x()[i], p.y()[i], cx, cy);
+                if (assign[i] != nearest) {
+                    assign[i] = nearest;
+                    changed = true;
+                }
+            }
+            double[] sx = new double[k], sy = new double[k];
+            int[] cnt = new int[k];
+            for (int i = 0; i < n; i++) {
+                sx[assign[i]] += p.x()[i];
+                sy[assign[i]] += p.y()[i];
+                cnt[assign[i]]++;
+            }
+            for (int c = 0; c < k; c++) {
+                if (cnt[c] > 0) {
+                    cx[c] = sx[c] / cnt[c];
+                    cy[c] = sy[c] / cnt[c];
+                } else {
+                    // Empty cluster: re-seed it on the point that is worst served by its current centre.
+                    int far = 0;
+                    double fd = -1;
+                    for (int i = 0; i < n; i++) {
+                        double d = sq(p.x()[i] - cx[assign[i]]) + sq(p.y()[i] - cy[assign[i]]);
+                        if (d > fd) {
+                            fd = d;
+                            far = i;
+                        }
+                    }
+                    cx[c] = p.x()[far];
+                    cy[c] = p.y()[far];
+                    changed = true;
+                }
+            }
+            if (!changed) break;                            // converged
+        }
+        for (int i = 0; i < n; i++) assign[i] = nearest(p.x()[i], p.y()[i], cx, cy);
+        return new Fit(cx, cy, assign);
     }
 
-    private double distanceSquared(Point a, Point b) {
-        double dLat = a.lat() - b.lat();
-        double dLng = a.lng() - b.lng();
-        return dLat * dLat + dLng * dLng;
+    private static List<ClusterResult> results(List<Point> points, Projected p, Fit fit) {
+        int k = fit.cx().length, n = points.size();
+        List<List<Double>> dist = new ArrayList<>();
+        double[] wsum = new double[k];
+        int[] cnt = new int[k];
+        for (int c = 0; c < k; c++) dist.add(new ArrayList<>());
+        for (int i = 0; i < n; i++) {
+            int c = fit.assign()[i];
+            cnt[c]++;
+            wsum[c] += p.w()[i];
+            dist.get(c).add(Math.sqrt(sq(p.x()[i] - fit.cx()[c]) + sq(p.y()[i] - fit.cy()[c])));
+        }
+        List<ClusterResult> out = new ArrayList<>();
+        for (int c = 0; c < k; c++) {
+            double radius = 0;
+            if (cnt[c] > 0) {
+                List<Double> d = dist.get(c);
+                d.sort(Double::compare);
+                radius = d.get(Math.max(0, (int) Math.ceil(0.9 * d.size()) - 1));
+            }
+            out.add(new ClusterResult(
+                    p.lat0() + fit.cy()[c] / METERS_PER_DEGREE,
+                    p.lng0() + fit.cx()[c] / (METERS_PER_DEGREE * p.cosLat0()),
+                    cnt[c], radius, cnt[c] == 0 ? 1.0 : wsum[c] / cnt[c]));
+        }
+        return out;
+    }
+
+    private static double silhouette(Projected p, Fit fit, int k) {
+        int n = p.x().length;
+        int step = Math.max(1, n / SILHOUETTE_SAMPLE);
+        double total = 0;
+        int counted = 0;
+        for (int i = 0; i < n; i += step) {
+            double[] sum = new double[k];
+            int[] cnt = new int[k];
+            for (int j = 0; j < n; j++) {
+                if (j == i) continue;
+                int c = fit.assign()[j];
+                sum[c] += Math.sqrt(sq(p.x()[i] - p.x()[j]) + sq(p.y()[i] - p.y()[j]));
+                cnt[c]++;
+            }
+            int own = fit.assign()[i];
+            counted++;
+            if (cnt[own] == 0) continue;                    // singleton cluster: silhouette 0
+            double a = sum[own] / cnt[own];
+            double b = Double.MAX_VALUE;
+            for (int c = 0; c < k; c++) {
+                if (c != own && cnt[c] > 0) b = Math.min(b, sum[c] / cnt[c]);
+            }
+            if (b == Double.MAX_VALUE) continue;
+            double m = Math.max(a, b);
+            total += m == 0 ? 0 : (b - a) / m;
+        }
+        return counted == 0 ? -1 : total / counted;
+    }
+
+    private static int nearest(double x, double y, double[] cx, double[] cy) {
+        int best = 0;
+        double bd = Double.MAX_VALUE;
+        for (int c = 0; c < cx.length; c++) {
+            double d = sq(x - cx[c]) + sq(y - cy[c]);
+            if (d < bd) {
+                bd = d;
+                best = c;
+            }
+        }
+        return best;
+    }
+
+    private static double sq(double v) {
+        return v * v;
     }
 }

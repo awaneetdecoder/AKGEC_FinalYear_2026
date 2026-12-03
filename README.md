@@ -316,13 +316,19 @@ All `/api/**` endpoints except sign-in and sign-up need `Authorization: Bearer <
 | `GET` | `/api/complaints/{id}` | any* | One complaint (*citizens: own only) |
 | `GET` | `/api/zones` | WORKER, OFFICER | Authorised disposal zones |
 | `POST` | `/api/worker/complaints/{id}/assign` | WORKER | Claim a job |
-| `POST` | `/api/worker/verify` | WORKER | `{complaintId, workerLatitude, workerLongitude}` → geofence verdict |
+| `POST` | `/api/worker/verify` | WORKER | `{complaintId, workerLatitude, workerLongitude, accuracyMeters?, mocked?}` → geofence + GPS-plausibility verdict |
 | `GET` | `/api/officer/stats` | OFFICER | Dashboard counters |
 | `GET` | `/api/officer/hotspots` | OFFICER | K-Means clusters + risk level |
 | `GET` | `/api/officer/chronic-zones` | OFFICER | Repeat-offence locations |
 | `GET` | `/api/officer/disposal-logs?authorised=false` | OFFICER | Cleanup attempts (filter for rejected) |
 | `POST` | `/api/officer/repeat-monitor/run` | OFFICER | Run the 72-hour check now |
 | `POST` | `/api/officer/hotspots/refresh` | OFFICER | Recompute hotspots now |
+| `POST` | `/api/officer/complaints/{id}/review` | OFFICER | Confirm (omit `severity`) or adjust the AI severity; original AI value is kept |
+| `POST` | `/api/officer/complaints/{id}/assign` | OFFICER | `{workerId}` dispatch a job to a worker |
+| `GET` | `/api/officer/workers` | OFFICER | Workers and their open load |
+| `GET` | `/api/officer/review-stats` | OFFICER | AI-vs-officer agreement matrix (validates Table 2 thresholds) |
+| `GET` | `/api/officer/hotspots/backtest?days=7` | OFFICER | Hold-out validation of the K-Means hotspots |
+| `GET` | `/api/public/config` | public | Non-sensitive runtime config (demo mode, AI mode, geofence limits) |
 | `GET` | `/actuator/health` | public | Health probe |
 
 ---
@@ -421,7 +427,12 @@ mvn verify          # unit tests + full-stack API test on in-memory H2
 |---|---|
 | `SeverityServiceTest` | Severity & SLA tables match the paper exactly |
 | `HaversineServiceTest` | Distances, and the 49 m ✅ / 51 m ❌ geofence boundary |
-| `KMeansServiceTest` | Separation of blobs, every point assigned once, tiny datasets, determinism |
+| `KMeansServiceTest` / `KMeansPlusPlusTest` | Separation of blobs, every point assigned once, tiny datasets, determinism, radius, severity weights, automatic k |
+| `HotspotBacktestTest` | Hold-out hit rate and lift of hotspot clusters |
+| `GpsPlausibilityTest` | Mock flag, coarse fix, missing telemetry, teleport jump, speed limits |
+| `ReviewMetricsTest` | Officer-vs-AI agreement, within-±1, bias, confusion matrix |
+| `DetectionPipelineTest` | Boxes kept in corner format, JSON round-trip, mock consistent with real maths |
+| `GeofenceHardeningIntegrationTest` | Spoofing attempts are rejected **and** logged as suspicious |
 | `BoxGeometryTest` | Overlapping detections are counted once |
 | `RoboflowResponseParsingTest` | Coverage maths, dominant class, confidence filter, fallback |
 | `ApiFlowIntegrationTest` | Auth & roles, CORS preflight, validation errors, and the **full story**: report → rejected far worker → accepted near worker → reward once → repeat trap reopens → priority queue |
@@ -436,8 +447,17 @@ mvn verify          # unit tests + full-stack API test on in-memory H2
 - **Role checks on every endpoint** (officer data is officer-only; citizens see only their own complaints).
 - **Geofence runs on the server**, and rejected attempts are stored as evidence.
 - Auth is self-issued JWT. To move to Firebase Auth later, replace the bodies of `AuthService.register/login`; everything downstream stays unchanged.
-- **Known limitation (from the paper):** a browser can't detect spoofed GPS, so a worker using the web portal could fake coordinates. Planned fix: a native worker app that reads Android's mock-location flag + server-side plausibility checks. Per the paper, the Flutter citizen app reads Android's `isFromMockProvider` flag and rejects simulated coordinates (that app lives outside this repo).
+- **GPS spoofing:** the server rejects mock-flagged, coarse (> 75 m) and physically impossible (> 200 km/h) positions and logs them as *suspicious* (set `GEOFENCE_REQUIRE_TELEMETRY=true` in production). **Known limitation:** a browser cannot read the mock flag and a rooted device can forge any telemetry; closing that fully needs the planned native worker app (Play Integrity). Per the paper, the Flutter citizen app reads Android's `isFromMockProvider` flag and rejects simulated coordinates (that app lives outside this repo).
 - Set `CORS_ORIGINS` to your real front-end URL and keep `SEED_SAMPLE_DATA=false` in production and choose a strong `STAFF_ACCESS_CODE`.
+
+---
+
+## 🎬 Demo & rehearsal
+
+- **Presentation script:** [`docs/DEMO_RUNBOOK.md`](docs/DEMO_RUNBOOK.md) (8-minute flow, one screen per paper gap, viva Q&A).
+- **Scripted end-to-end check against a running server:** `python scripts/demo_flow.py`
+- **Portal UI test (no browser needed):** `cd scripts/portal_smoke && npm install && npm test`
+- **Setup / troubleshooting:** [`docs/SETUP_GUIDE.md`](docs/SETUP_GUIDE.md)
 
 ---
 
@@ -449,8 +469,12 @@ mvn verify          # unit tests + full-stack API test on in-memory H2
 | Staff Portal (sign-up/sign-in, citizen, worker, officer views) | ✅ Complete |
 | YOLOv11 model (89.54 % mAP@0.5) | ✅ Trained · plug in via Roboflow env vars |
 | Flutter citizen app | ✅ Source complete in `swachhdrishti-app/` (not yet compiled/run on a device – see its README) |
+| Officer review loop (confirm/adjust severity, assign worker) | ✅ Implemented (paper §4.1) |
+| GPS plausibility checks + audit tab | ✅ Implemented (server side) |
+| Annotated detections, live map, hotspot back-test | ✅ Implemented |
+| Held-out detector evaluation | ⏳ Script ready (`ml/evaluate_detector.py`) - needs a new labelled test set |
 | Outdoor geofence field trials | ⏳ Planned |
-| K-Means validation on 30 days of live data | ⏳ Needs live deployment |
+| K-Means validation on 30 days of live data | ⏳ Back-test ready - needs live deployment |
 
 **Roadmap:** hazardous & e-waste classes · native worker app with mock-GPS detection · push notifications (Firebase Cloud Messaging) · multilingual voice complaints · drone imagery for sparse-reporting areas · oversampling for weak classes like 1B · longitudinal field study with a partner municipal body.
 

@@ -88,6 +88,7 @@ public class OfficerController {
         stats.put("total", complaintRepository.count());
         stats.put("chronicZones", chronicZoneRepository.count());
         stats.put("rejectedCleanupAttempts", disposalLogRepository.countByIsAuthorisedFalse());
+        stats.put("suspiciousCleanupAttempts", disposalLogRepository.countBySuspiciousTrue());
         return stats;
     }
 

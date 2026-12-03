@@ -32,6 +32,12 @@ services:
       ROBOFLOW_MODEL_URL: ${ROBOFLOW_MODEL_URL:-}
       CORS_ORIGINS: ${CORS_ORIGINS:-*}
       DEMO_MODE: ${DEMO_MODE:-false}
+      SEED_SAMPLE_DATA: ${SEED_SAMPLE_DATA:-false}
+      ROBOFLOW_TIMEOUT_MS: ${ROBOFLOW_TIMEOUT_MS:-3000}
+      GEOFENCE_REQUIRE_TELEMETRY: ${GEOFENCE_REQUIRE_TELEMETRY:-true}
+    volumes:
+      - uploads:/app/uploads      # citizen photos survive container rebuilds
 
 volumes:
   dbdata:
+  uploads:

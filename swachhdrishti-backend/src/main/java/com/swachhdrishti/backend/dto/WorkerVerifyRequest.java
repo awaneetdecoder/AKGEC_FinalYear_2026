@@ -22,4 +22,15 @@ public class WorkerVerifyRequest {
     @DecimalMin("-180.0")
     @DecimalMax("180.0")
     private Double workerLongitude;
+
+    // --- Telemetry (optional unless app.geofence.require-telemetry=true) ---
+
+    // Horizontal accuracy radius reported by the device, in metres (browser: coords.accuracy).
+    @DecimalMin("0.0")
+    @DecimalMax("100000.0")
+    private Double accuracyMeters;
+
+    // True if the client detected a mock-location provider (native Android: Location.isMock()).
+    // A browser cannot know this and leaves it null.
+    private Boolean mocked;
 }
